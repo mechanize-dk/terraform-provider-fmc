@@ -1,4 +1,10 @@
-## Unreleased
+## 2.8.0
+
+- (Enhancement) Add support for `fmc_access_control_policy_logging`
+- (Enhancement) Add support for `fmc_access_control_policy_advanced_logging`
+- (Fix) `ftd_platform_settings_syslog_servers`: `port` now can be set to 514
+
+## 2.7.0
 
 - (Enhancement) Add support for `fmc_device_eigrp`
 - (Enhancement) `fmc_chassis`: Add `deploy_on_destroy` attribute to trigger chassis deployment just before the chassis is removed from FMC
