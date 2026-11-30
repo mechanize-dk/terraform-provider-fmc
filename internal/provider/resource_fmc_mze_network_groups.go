@@ -19,6 +19,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -243,6 +244,20 @@ func (r *MzeNetworkGroupsResource) Read(ctx context.Context, req resource.ReadRe
 		state.fromBodyPartial(ctx, res)
 	}
 
+	// mechanize-dk:patch13 begin — drift the generated model does not surface.
+	// See resource_fmc_mze_network_groups_drift.go.
+	byId := networkGroupsIndexById(res)
+	if !imp {
+		networkGroupsMergeUnmanaged(ctx, &state, byId)
+	}
+	renamedJSON, err := json.Marshal(networkGroupsFindRenamed(state, byId))
+	if err != nil {
+		resp.Diagnostics.AddError("Internal Error", fmt.Sprintf("Failed to record renamed network groups: %s", err))
+		return
+	}
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, mzeRenamedPrivateKey, renamedJSON)...)
+	// mechanize-dk:patch13 end
+
 	tflog.Debug(ctx, fmt.Sprintf("%s: Read finished successfully", state.Id.ValueString()))
 
 	diags = resp.State.Set(ctx, &state)
@@ -277,6 +292,12 @@ func (r *MzeNetworkGroupsResource) Update(ctx context.Context, req resource.Upda
 	resp.Diagnostics.Append(diags...)
 
 	tflog.Debug(ctx, fmt.Sprintf("%s: Update finished successfully", plan.Id.ValueString()))
+
+	// mechanize-dk:patch13 — renames recorded by Read are now repaired (or the
+	// error above keeps them recorded for the next attempt).
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, mzeRenamedPrivateKey, []byte("{}"))...)
+	}
 
 	diags = resp.State.Set(ctx, &state)
 	resp.Diagnostics.Append(diags...)
@@ -356,11 +377,16 @@ func (r *MzeNetworkGroupsResource) updateSubresources(ctx context.Context, tfsdk
 		tflog.Debug(ctx, fmt.Sprintf("%s: bulk ordered for Create: %+v", plan.Id.ValueString(), readable))
 	}
 
+	// Warnings (e.g. an adopted pre-existing group) must reach the operator
+	// even though the steps below reuse the diags variable.
+	var warnings diag.Diagnostics
+
 	for _, bulk := range bulks {
 		state, diags = bulk.Create(ctx, plan, state, r.client, reqMods...)
 		if diags.HasError() {
-			return state, diags
+			return state, append(warnings, diags...)
 		}
+		warnings.Append(diags...)
 		for _, group := range bulk.groups {
 			tmp := plan.Items[group.name]
 			tmp.Id = state.Items[group.name].Id
@@ -372,7 +398,7 @@ func (r *MzeNetworkGroupsResource) updateSubresources(ctx context.Context, tfsdk
 	for _, group := range seq {
 		ok, diags := helpers.IsConfigUpdatingAt(ctx, tfsdkPlan, tfsdkState, path.Root("items").AtMapKey(group.name))
 		if diags.HasError() {
-			return state, diags
+			return state, append(warnings, diags...)
 		}
 		if !ok {
 			continue
@@ -383,17 +409,26 @@ func (r *MzeNetworkGroupsResource) updateSubresources(ctx context.Context, tfsdk
 
 		body, diags := group.Body(ctx, plan)
 		if diags.HasError() {
-			return state, diags
+			return state, append(warnings, diags...)
 		}
 
 		res, err := r.client.Put(plan.getPath()+"/"+url.QueryEscape(updating), body, reqMods...)
 		if err != nil {
-			return state, diag.Diagnostics{
-				diag.NewErrorDiagnostic("Client Error", fmt.Sprintf("Failed to configure object (PUT), got error: %s, %s", err, res.String())),
-			}
+			return state, append(warnings,
+				diag.NewErrorDiagnostic("Client Error", fmt.Sprintf("Failed to update network group %q (id=%s) (PUT), got error: %s, %s", group.name, updating, err, res.String())),
+			)
 		}
 
-		state.Items[group.name] = plan.Items[group.name]
+		updated := plan.Items[group.name]
+		// mechanize-dk:patch13 — ModifyPlan marks "type" unknown to force the
+		// update of a group renamed on the FMC; resolve it from the response.
+		if updated.Type.IsUnknown() {
+			updated.Type = types.StringValue("NetworkGroup")
+			if value := res.Get("type"); value.Exists() && value.String() != "" {
+				updated.Type = types.StringValue(value.String())
+			}
+		}
+		state.Items[group.name] = updated
 		tflog.Debug(ctx, fmt.Sprintf("%s: Subresource %s: Update finished successfully", updating, group.name))
 	}
 
@@ -401,7 +436,7 @@ func (r *MzeNetworkGroupsResource) updateSubresources(ctx context.Context, tfsdk
 	stateBody := state.toBody(ctx, NetworkGroups{})
 	delSeq, diags := graphTopologicalSeq(ctx, stateBody)
 	if diags.HasError() {
-		return state, diags
+		return state, append(warnings, diags...)
 	}
 
 	if r.client.FMCVersionParsed.LessThan(minFMCVersionBulkDeleteNetworkGroups) {
@@ -506,7 +541,7 @@ func (r *MzeNetworkGroupsResource) updateSubresources(ctx context.Context, tfsdk
 		tflog.Debug(ctx, fmt.Sprintf("%s: Bulk Delete of subresources: finished", plan.Id.ValueString()))
 	}
 
-	return state, nil
+	return state, warnings
 }
 
 // softDelete renames the network group to __gc_<id> and replaces its content with a single

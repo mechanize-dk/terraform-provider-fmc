@@ -27,6 +27,7 @@ Use this file to re-apply all patches after a sync with upstream.
 | 10 | `fmc_access_rules.Read` dedup by Id | `resource_fmc_access_rules.go` (Read, not template-generated, delimited by `// mechanize-dk:patch10 begin/end`) | Low — small block, file section not under template markers |
 | 11 | `fmc_ftd_manual_nat_rule` duplicate-by-index recovery | `resource_fmc_ftd_manual_nat_rule.go` (Create, hand-maintained, delimited by `// mechanize-dk:patch11 begin/end`) + `helpers/dup_recovery.go` (new) | Low — hand-edit lives outside template markers; helper is a new file |
 | 12 | Bulk NAT tenant resources (`fmc_mze_manual_nat_rules`, `fmc_mze_auto_nat_rules`) | new `resource_fmc_mze_*_nat_rules.go`, `helpers/nat_match.go`, `helpers/dup_recovery_autonat.go` + 2-line edits in `gen/templates/provider.go` and `gen/doc_category.go` | Low — new files survive; only the two registration edits can conflict |
+| 13 | `fmc_mze_network_groups` drift handling (rename, adoption content, members added on FMC) | new `resource_fmc_mze_network_groups_drift.go` (+ test); edits in hand-written `resource_fmc_mze_network_groups.go` (`// mechanize-dk:patch13`) and `resource_fmc_network_groups_idempotency.go` | Low — fork-only files; depends on the generated `NetworkGroups` model shape |
 
 ---
 
@@ -475,6 +476,7 @@ Not touched by upstream; all files survive merges.
 - `tests/network_groups_safe/` — verifies `fmc_mze_network_groups` at 1000 groups + rules (directory name kept for historical continuity)
 - `tests/stress-test/` — end-to-end stress test with MITM proxy for full API visibility
 - `tests/bulk_nat_tenants/` — verifies Patch 12 (10 scenarios; needs `--ftdv <device>`)
+- `tests/mze_network_groups_drift/` — verifies Patch 13 (6 scenarios)
 
 ---
 
@@ -860,6 +862,96 @@ Unit test: `internal/provider/mze_nat_match_plan_test.go`.
 
 ---
 
+## Patch 13 — `fmc_mze_network_groups` drift handling
+
+### Problem
+
+A stress test against the testlab FMC found three ways in which
+`fmc_mze_network_groups` and FMC could disagree without Terraform noticing:
+
+1. **Rename on FMC.** The group name is the map key. `fromBodyPartial` (the
+   generated model shared with upstream `fmc_network_groups`) looks every item
+   up by id and never reads the `name` FMC returns, so a group renamed on FMC
+   produced "No changes" forever.
+2. **Adoption without content.** `networkGroupsFindOrCreate` (Patch 2) adopted
+   an existing same-name group by copying its id into state next to the
+   *planned* content, without writing that content. The apply succeeded while
+   FMC still held the old literals; only the next apply corrected it.
+3. **Members added on FMC.** `fromBodyPartial` refreshes only the literals and
+   objects already in state (upstream design, stated in its doc comment), so a
+   literal or object added on FMC was invisible.
+
+### Solution
+
+All of it is fork-only code; the generated model is untouched.
+
+**New file `internal/provider/resource_fmc_mze_network_groups_drift.go`**
+
+- `networkGroupsFindRenamed` — state items whose id exists on FMC under
+  another name.
+- `networkGroupsMergeUnmanaged` — appends FMC literals / objects / child
+  groups that are missing from state, so the next plan removes them in place.
+  Matching uses `networkGroupLiteralKey` (canonical IP form, `/32` and `/128`
+  host prefixes dropped) and object id, so notation differences give no diff
+  and an item with no members keeps its null value.
+- `ModifyPlan` — the rename has no attribute to diff on, so Read records the
+  renamed groups in private state (key `mze_renamed`) and `ModifyPlan` marks
+  the computed `type` of those items unknown. That plans an in-place update;
+  the existing PUT path then writes the configured name back onto the same
+  id. A plan warning names the group, its id and its FMC name.
+
+**Edits in `resource_fmc_mze_network_groups.go`** (hand-written file)
+
+- `Read`: block delimited by `// mechanize-dk:patch13 begin/end` calls the two
+  helpers above and stores the rename record. It reuses the one bulk list
+  call; there are no per-item requests.
+- `Update`: clears the rename record after a successful apply.
+- `updateSubresources`: resolves the unknown `type` from the PUT response,
+  names the group and id in PUT errors, and returns warning diagnostics
+  instead of dropping them.
+
+**Edit in `resource_fmc_network_groups_idempotency.go`** (Patch 2 file)
+
+- When the adopted group's content differs from the configuration
+  (`networkGroupContentEqual`: description, overridable, literal set, object
+  set), PUT the configured body onto the existing id and return a warning
+  diagnostic. Identical content is adopted with no request and no warning, so
+  recovery from an unanswered bulk POST of 1000 groups costs the same as
+  before.
+- This file is shared, so upstream `fmc_network_groups` gets the same
+  convergence. Its `updateSubresources` (upstream code, not patched) only
+  returns error diagnostics, so there the warning appears in the provider log
+  (`tflog.Warn`) and not in the apply output.
+
+State keeps the planned values after an adoption, not what FMC echoes back:
+Terraform rejects an apply whose result differs from the plan.
+
+### Not covered
+
+- `fmc_network_group` (singular) and `fmc_network_groups` still do not detect
+  members added on FMC; `fmc_network_groups` still does not detect a rename.
+  Both come from the generated model. Fixing them means changing
+  `fromBodyPartial` semantics in the template for every resource.
+- Patch 1 (`IngestOnConflict`) has the same adopt-without-writing behaviour
+  for the standard resources. Not changed here.
+- A host literal configured with `/32` is still a perpetual diff (upstream
+  behaviour; the schema description tells users not to use it).
+
+### Test coverage
+
+- Unit: `resource_fmc_mze_network_groups_drift_test.go` (rename detection,
+  member merge incl. IPv6 / duplicates / null, content comparison).
+- Live: `tests/mze_network_groups_drift/run_test.sh` — baseline no-diff,
+  rename, adoption, added literal, deleted group, import (6 scenarios).
+
+### Conflict risk on sync
+
+Low. New files survive merges. If upstream reworks the `NetworkGroups` model
+(field names, `synthesizeNetworkGroups`, `networkGroupsBulk`), the helpers may
+need adjusting — the drift suite will show it.
+
+---
+
 ## Re-applying after upstream sync
 
 After `git merge origin/main` (or rebase):
@@ -914,11 +1006,17 @@ After `git merge origin/main` (or rebase):
    the "Patch 12" section above. `tests/bulk_nat_tenants/` is in `tests/`
    and survives by virtue of Patch 9.
 
+11. **Patch 13** — `resource_fmc_mze_network_groups_drift.go` and its test are
+   new files and survive merges. Check that the `// mechanize-dk:patch13`
+   block is still in `Read` of `resource_fmc_mze_network_groups.go` and that
+   the code compiles against the (generated) `NetworkGroups` model. Run
+   `tests/mze_network_groups_drift/run_test.sh`.
+
 After the checks above, `go generate` must leave `git diff` empty (this is
 the CI check), and every suite under `tests/` must pass against a live FMC:
 `idempotency` (with `--ftdv`), `rule_position`, `network_groups_safe` at
-`--count 10` and `--count 1000`, `bulk_nat_tenants` (with `--ftdv`) and
-`stress-test --count 1000`.
+`--count 10` and `--count 1000`, `bulk_nat_tenants` (with `--ftdv`),
+`mze_network_groups_drift` and `stress-test --count 1000`.
 
 ---
 

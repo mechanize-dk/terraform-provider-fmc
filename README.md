@@ -32,7 +32,12 @@ Currently the following resources have been added:
   <br>Same model for auto-NAT. Exposed as an unordered `map(rules)` because FMC orders auto-NAT rules by specificity at runtime — the map key is the tenant identifier. Has its own duplicate-recovery path that searches by `originalNetwork.id` — FMC enforces uniqueness on that field, making it the natural recovery key.
 
 - **fmc_mze_network_groups**
-  <br>Is a drop-in replacement for `fmc_network_groups` that handles a dependency problem the FMC has with network group deletion.
+  <br>Is a drop-in replacement for `fmc_network_groups` that handles a dependency problem the FMC has with network group deletion, and that corrects changes made to its groups directly on the FMC:
+    - A group **renamed** on the FMC is renamed back in place on the next apply. Its id does not change, so rules referencing it are untouched.
+    - **Literals or objects added** to a group on the FMC are removed in place on the next apply.
+    - If a group with the configured name **already exists** on the FMC, it is adopted (its id is kept) and its content is overwritten with the configured values in the same apply. A warning names the group and its id.
+
+  The deletion problem:
   When Terraform destroys or replaces a network group that is still referenced by an access-rule (or another group), the FMC rejects the DELETE with HTTP 400. The standard `fmc_network_groups` resource fails with an error, and the network group is left behind in the FMC — requiring manual cleanup.
   This happens in a common Terraform pattern: `fmc_network_groups` has `depends_on = [fmc_access_rules]` to ensure rules are created before groups. The dependency also controls the destroy order — but destroy order is the reverse of create order, so Terraform destroys (or updates) `fmc_network_groups` *before* it updates `fmc_access_rules`. If a rule still holds a reference to a group being deleted, the FMC rejects it.
   Instead of failing, `fmc_mze_network_groups` performs a **soft delete**:
