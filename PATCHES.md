@@ -4,6 +4,9 @@ This document describes every change made in this fork relative to upstream.
 The fork diverged at upstream commit **`701b7f56`** ("Add support for network
 objects overrides (#378)"), which corresponds to the **v2.0.1** release.
 
+**Last synced with upstream:** **v2.8.0** (upstream `75eaa5e0`), merged
+2026-11-30 as `2c54b83d`. See [Sync history](#sync-history) at the end.
+
 Use this file to re-apply all patches after a sync with upstream.
 
 ---
@@ -40,8 +43,14 @@ object into state.
 
 The Create function in the resource template delegates conflict resolution to
 `helpers.IngestOnConflict` (Patch 5). This applies to all resources that have
-`data_source_query: true` on a name attribute (~69 resources). It does **not**
-apply to `PutCreate`, `IsBulk`, or `IsOverride` resources.
+`data_source_query: true` on a name attribute (80 generated resource files as
+of the v2.8.0 sync). It does **not** apply to `PutCreate`, `IsBulk`, or
+`IsOverride` resources.
+
+Quick check after a sync — the count must not drop:
+```bash
+grep -l "helpers.IngestOnConflict" internal/provider/resource_fmc_*.go | wc -l
+```
 
 ### File: `gen/templates/resource.go`
 
@@ -54,7 +63,7 @@ with:
 
 ```go
 {{- if and (not .PutCreate) (hasDataSourceQuery .Attributes)}}
-{{- $dataSourceAttribute := getDataSourceQueryAttribute .}}
+{{- $dataSourceAttribute := index (getDataSourceQueryAttributes .) 0}}
 var ingestID string
 if err != nil {
     ingestID, res, err = helpers.IngestOnConflict(ctx, r.client, plan.getPath(), err, res,
@@ -84,6 +93,10 @@ plan.Id = types.StringValue(res.Get("id").String())
 plan.fromBodyUnknowns(ctx, res)
 {{- end}}
 ```
+
+Upstream removed the singular `getDataSourceQueryAttribute` template helper
+(v2.6.1 sync); the block now takes the first element of the plural
+`getDataSourceQueryAttributes`.
 
 **After applying:** run `go generate` to propagate to all generated
 `resource_fmc_*.go` files.
@@ -461,6 +474,7 @@ Not touched by upstream; all files survive merges.
 - `tests/rule_position/` — verifies access rule position-change handling
 - `tests/network_groups_safe/` — verifies `fmc_mze_network_groups` at 1000 groups + rules (directory name kept for historical continuity)
 - `tests/stress-test/` — end-to-end stress test with MITM proxy for full API visibility
+- `tests/bulk_nat_tenants/` — verifies Patch 12 (10 scenarios; needs `--ftdv <device>`)
 
 ---
 
@@ -899,3 +913,18 @@ After `git merge origin/main` (or rebase):
    `extraDocs`. If upstream reworked either file, re-apply the changes from
    the "Patch 12" section above. `tests/bulk_nat_tenants/` is in `tests/`
    and survives by virtue of Patch 9.
+
+After the checks above, `go generate` must leave `git diff` empty (this is
+the CI check), and every suite under `tests/` must pass against a live FMC:
+`idempotency` (with `--ftdv`), `rule_position`, `network_groups_safe` at
+`--count 10` and `--count 1000`, `bulk_nat_tenants` (with `--ftdv`) and
+`stress-test --count 1000`.
+
+---
+
+## Sync history
+
+| Date | Upstream | Merge commit | Fork adjustments | Verification |
+|------|----------|--------------|------------------|--------------|
+| 2026-11-06 | v2.6.1 + 9 (`3ce0e394`) | `e09afbec` | Patch 1 template switched to `index (getDataSourceQueryAttributes .) 0`; code regenerated so Patch 1 covers upstream's new resources | All live suites green on lab FMC 7.6.1 |
+| 2026-11-30 | v2.8.0 (`75eaa5e0`) | `2c54b83d` | `go.sum` conflict only (took upstream, `go mod tidy`); no patch needed re-applying. New `fmc_access_control_policy_logging` / `_advanced_logging` are `put_create`, so Patch 1 does not apply to them. `_VERSION` 0.4.4 -> 0.5.0 | `go generate` diff empty; idempotency 8/8, network_groups_safe 5/5 at 10 and 1000, bulk_nat_tenants 10/10, stress-test 1000 passed, rule_position ran clean — lab FMC 7.6.1 |
