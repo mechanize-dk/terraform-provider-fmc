@@ -1,0 +1,97 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+## Example Usage
+
+{{ tffile .ExampleFile }}
+
+## Behaviour
+
+`items` is a map. The provider compares state and plan **by key** and applies the difference in this order:
+
+1. **Create** the new keys with a bulk `POST` (chunks of 1000).
+2. **Move** ordered-group members that are out of order (see below).
+3. **Update** the changed keys with one `PUT` each. The rule id is kept; a changed `name` is a rename in place.
+4. **Delete** the removed keys with a bulk `DELETE`.
+
+Deletes come last, so an apply that fails part-way leaves extra rules on the FMC, never missing ones. After a failed update the state holds what actually exists on the FMC.
+
+- A rule that was **deleted on the FMC** is removed from state on the next read and re-created under its key.
+- A rule that was **renamed or changed on the FMC** is put back in place, keeping its id.
+- A rule that was **moved on the FMC** gets a new id from the FMC. The next read finds it again by its name in the same category and records the new id.
+- If a rule with the configured name **already exists** in the same category (for example after an interrupted apply), it is adopted: its id is kept, it is overwritten with the configured values and a warning names it. A failed *create* of the whole resource saves no state for this reason; simply apply again.
+- Only rules whose ids are in this resource's state are ever read, changed, moved or deleted. Rules of other owners in the same policy are not touched.
+- A rule that was moved to another category on the FMC is not moved back.
+
+### Ordered groups
+
+The order of rules is **not managed**, with one exception: rules that share an `order_group` are kept in ascending `order_rank` relative to each other (a lower rank sits higher up and is matched first).
+
+- Members do not have to be adjacent. Where the group sits in the category, and its position relative to any other rule or group, is never checked or changed.
+- A group that is entirely new is appended in rank order. A new member of an existing group is inserted directly before the member with the next higher rank (or directly after the one with the next lower rank).
+- A member is moved only when its group's order is broken: by a rank change, by joining a group, or by a change made on the FMC. Only the smallest possible set of members is moved. Leaving a group never moves a rule.
+- **The FMC gives a moved rule a new id.** The plan shows the `id` of each member that will be moved as `(known after apply)` and prints a warning naming them. Anything that references `items[<key>].id` of such a rule changes with it.
+- Rule indexes count across the whole policy and shift when anybody adds or removes a rule above. The provider reads the neighbour's index right before each positional call and, after the apply, re-reads every group it touched. A group found out of order is re-placed (up to 3 times); if that is not possible the apply fails and names the group and its rules. It never leaves a group silently out of order.
+- You should still **serialize writes to one Access Control Policy**. The FMC also allows only one REST API session per user: a second process that logs in with the same user invalidates the first one's token.
+
+`terraform validate` and `terraform plan` reject `order_rank` without `order_group` (and the reverse), two members of a group with the same rank, and a group with fewer than 2 members.
+
+### Differences from `fmc_access_rules` items
+
+The item attributes are those of `fmc_access_rules`, plus `order_group` and `order_rank`, with these differences:
+
+- `id` keeps its value across every operation except a re-create of the rule and a move of an ordered-group member.
+- `variable_set_id` is optional and computed. The FMC assigns its default variable set to every rule; when the attribute is not configured that value is kept in state and does not show up as a change.
+- `description` is write-only on the FMC: it is sent, but the FMC never returns it. It can therefore not be read on import (see below), and a change made to it on the FMC is not detected.
+- Like `fmc_access_rules`, a normal read only refreshes the values an item already manages. Fields the FMC adds on its own (for example extra fields or a different case of `type` on zones, `log_connection_begin`, `syslog_severity`) therefore never produce a diff. A `null` collection and one the FMC returns empty are treated alike; prefer `null` over `[]` in the configuration, since Terraform itself reports `[]` against an imported `null` as a change.
+
+## Import
+
+The import id is a JSON object, because item keys may contain `:`, `>`, `,`, `[` and `]`:
+
+```json
+{"domain":"Global","access_control_policy_id":"<acp id>","category_name":"<category>","items":{"<key>":"<rule id>"}}
+```
+
+- `domain` is optional. `section` (`mandatory` or `default`) replaces `category_name` for rules outside a category.
+- **`domain`, `access_control_policy_id`, `category_name` and `section` must be exactly what the configuration sets.** All four force replacement, so a difference (for example `"domain":"Global"` in the import id while the configuration sets no `domain`) makes the plan replace the resource, which deletes and re-creates every rule. Check that the plan says `0 to add, 0 to destroy` before applying a migration.
+- `items` maps every key to the id of an existing rule. It may be empty, which gives a resource with no rules. Several thousand entries are fine.
+- A rule that is not in the given category or section is rejected.
+- An item may also be an object, to supply the attributes that cannot be read from the FMC. Without `description` here, a configuration that sets `description` shows an in-place update on the first plan after the import:
+
+```json
+{"<key>":{"id":"<rule id>","description":"...","order_group":"...","order_rank":1}}
+```
+
+Migrating from `fmc_access_rule` instances, with no change on the FMC and every rule id kept:
+
+```terraform
+removed {
+  from = fmc_access_rule.legacy
+  lifecycle {
+    destroy = false
+  }
+}
+
+import {
+  to = fmc_mze_access_rules.tenant
+  id = jsonencode({
+    access_control_policy_id = local.acp_id
+    category_name            = "tenant:mobile-core"
+    items = { for key, rule in local.rules : key => {
+      id          = local.legacy_rule_ids[key]
+      description = rule.description
+    } }
+  })
+}
+```
+
+{{ .SchemaMarkdown | trimspace }}

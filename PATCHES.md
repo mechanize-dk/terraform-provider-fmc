@@ -28,6 +28,7 @@ Use this file to re-apply all patches after a sync with upstream.
 | 11 | `fmc_ftd_manual_nat_rule` duplicate-by-index recovery | `resource_fmc_ftd_manual_nat_rule.go` (Create, hand-maintained, delimited by `// mechanize-dk:patch11 begin/end`) + `helpers/dup_recovery.go` (new) | Low — hand-edit lives outside template markers; helper is a new file |
 | 12 | Bulk NAT tenant resources (`fmc_mze_manual_nat_rules`, `fmc_mze_auto_nat_rules`) | new `resource_fmc_mze_*_nat_rules.go`, `helpers/nat_match.go`, `helpers/dup_recovery_autonat.go` + 2-line edits in `gen/templates/provider.go` and `gen/doc_category.go` | Low — new files survive; only the two registration edits can conflict |
 | 13 | `fmc_mze_network_groups` drift handling (rename, adoption content, members added on FMC) | new `resource_fmc_mze_network_groups_drift.go` (+ test); edits in hand-written `resource_fmc_mze_network_groups.go` (`// mechanize-dk:patch13`) and `resource_fmc_network_groups_idempotency.go` | Low — fork-only files; depends on the generated `NetworkGroups` model shape |
+| 14 | New resource `fmc_mze_access_rules` (keyed bulk access rules, ordered groups) + provider-wide minimum FMC version 10.1.1 | new `resource_fmc_mze_access_rules*.go`, `helpers/order_groups.go`, `helpers/min_fmc_version.go`, `templates/resources/mze_access_rules.md.tmpl`; edits in `gen/templates/provider.go` (`// mechanize-dk:patch14`, import, registration) and `gen/doc_category.go` | Low — new files survive; the three template edits can conflict. Depends on the generated `AccessRules` model and on `fmc_access_rules`' `items` schema being a nested list |
 
 ---
 
@@ -952,6 +953,149 @@ need adjusting — the drift suite will show it.
 
 ---
 
+## Patch 14 — New resource `fmc_mze_access_rules` + minimum FMC version 10.1.1
+
+### Problem
+
+Upstream `fmc_access_rules` holds its rules in an ordered list and, on any
+change, runs `truncateRulesAt(…, 0)` followed by `createRulesAt(…)`: every rule
+is deleted and re-created. All rules get new ids, they move to the end of the
+category, and a failure between the delete and the create leaves the tenant with
+no rules in a policy that other tenants deploy.
+
+### Solution
+
+`fmc_mze_access_rules` manages one tenant's rules in one category (or section)
+of a shared Access Control Policy as a **map keyed by a caller-chosen key**.
+
+- **Schema and JSON are reused, not copied.** `Schema()` calls
+  `AccessRulesResource.Schema()` and takes the top-level attributes and the
+  `items` nested attributes from it; `MzeAccessRulesItem` embeds the generated
+  `AccessRulesItems`; a rule is encoded/decoded by wrapping it in a one-item
+  `AccessRules` and calling the generated `toBody` / `fromBody` /
+  `fromBodyPartial`. An upstream sync that adds a rule attribute needs no work
+  here. Overrides: `id` (`UseNonNullStateForUnknown` — plain
+  `UseStateForUnknown` plans `null` for a key that is new in an existing
+  resource), `variable_set_id` (Optional+Computed, see below), and the added
+  `order_group` / `order_rank`.
+- **`reconcile()`** (shared by Create and Update) applies the key diff in this
+  order: bulk create → move ordered-group members → PUT changed keys one by one
+  → bulk delete → verify group order. It always returns what exists on the FMC,
+  and Update saves that as state also when it fails. Create saves **no** state
+  on failure (Terraform would taint and replace the resource, deleting every
+  rule); the next apply adopts what exists.
+- **Adoption.** A bulk POST is all-or-nothing on a duplicate name (HTTP 400
+  "A rule with the name … already exists"). The chunk's rules are then looked up
+  by exact name in a listing of the policy; those in this resource's
+  category/section keep their id and are overwritten with a PUT (warning with
+  name and id), the rest are POSTed. A same-name rule elsewhere in the policy is
+  an error. The NAT duplicate-recovery helpers (`FindDuplicateByIndex`) are not
+  reused: they parse "Duplicate entry … at rule index (N)", which access rules
+  never emit.
+- **Read** fetches rules with the name filter in batches (250 values or ~2500
+  characters, `expanded=true&limit=1000`, paginated) and matches the result by
+  **id**. See "FMC 10.1.1 facts" for why the filter value is a *prefix* of the
+  name. Rules the filter did not return are fetched by id; more than
+  `mzeListAllThreshold` (20) of them — typically the first read after an import
+  — are resolved with one paginated listing of the policy instead. An id that is
+  gone is looked up by exact name in the same category (a move on the FMC gives
+  the rule a new id); only then is the key dropped from state.
+- **Import** takes a JSON object (keys may contain `: > , [ ]`):
+  `{"domain":…,"access_control_policy_id":…,"category_name"|"section":…,"items":{"<key>":"<rule id>"}}`.
+  An item may be an object `{"id","description","order_group","order_rank"}` to
+  supply what the FMC cannot return.
+- **Ordered groups** (`resource_fmc_mze_access_rules_order.go`,
+  `helpers/order_groups.go`): members of one `order_group` are kept in ascending
+  `order_rank`; nothing else is ordered. Read stores every rule's `ruleIndex` in
+  private state (`mze_order`); `ModifyPlan` computes, per group, the members
+  outside the longest increasing subsequence and marks their `id` unknown with a
+  warning. At apply time only members with an unknown planned id may be moved
+  (`OrderMember.Fixed`); if the others are out of order the apply fails before
+  writing and asks for a new plan. Placement is always relative to members that
+  are in order: before the next higher rank, else after the next lower one.
+- **Provider-wide FMC minimum.** `helpers.CheckMinFMCVersion` is called at the
+  end of `FmcProvider.Configure` (`// mechanize-dk:patch14` in
+  `gen/templates/provider.go`). The provider fails to configure on an FMC older
+  than `helpers.MinFMCVersion` (10.1.1). Fork release v2.8.100 is the last one
+  for older FMCs. Consequently this resource has no "one by one" fallback for
+  FMCs without bulk support.
+
+### FMC 10.1.1 facts (probed on the lab FMC, 10.1.1 build 1)
+
+| Call | 7.6.1 | 10.1.1 |
+|------|-------|--------|
+| Bulk POST, no insert parameter | appended in list order | same |
+| Bulk POST with `insertBefore`/`insertAfter=<ruleIndex>` | placed as a block, list order | same |
+| Bulk POST containing an existing name | 400, nothing created | same (+ `bulkPayloadIndex`) |
+| Bulk PUT with `insertBefore`/`insertAfter` (+`category`) | **400** "Invalid query parameter for the PUT operation" | 200, rule moved, **new id**; content in the same call is applied |
+| Single-rule PUT with insert parameters | 400 | 400 |
+| Content-only PUT (bulk or single) | id and position kept | same |
+| Bulk DELETE `filter=ids:` with one unknown id | — | 404, nothing deleted |
+
+Further facts on 10.1.1 that the code depends on:
+
+- `ruleIndex` counts across the whole policy. There is no call that returns the
+  index of several rules atomically, so `groupMembers()` reads a group's
+  positions until two consecutive rounds agree (max 6 rounds).
+- `filter=name:` — one value matches anywhere in the name; **several
+  comma-separated values are prefix matches**. A value containing `>`, `<` or
+  `:` is rejected with 400 "filter is mandatory query parameter for rules".
+  `mzeFilterToken()` therefore sends the name up to its first character outside
+  `[A-Za-z0-9 ._()-]`. The filter's index lags about 5 s behind writes.
+- `description` is write-only: accepted, never returned.
+- Every rule gets `variableSet` (the default set) from the FMC, hence
+  `variable_set_id` Optional+Computed with a modifier that keeps the state value
+  (also `null`) for a rule that exists.
+- One REST token per user: a new login invalidates the previous token. Two
+  processes using the same FMC user keep logging each other out.
+
+### What needed normalisation
+
+| Attribute | How it is kept from producing a diff |
+|-----------|--------------------------------------|
+| `source_zones` / `destination_zones`, `log_connection_begin` / `_end`, `syslog_severity` when unset, `null` vs empty collections returned by the FMC | Nothing fork-specific: the normal read uses `fromBodyPartial`, which only refreshes what the item already manages; the import read uses `fromBody`, which maps absent collections to `null` and applies the schema defaults. Zones only have `id` in the schema (the type is sent as a constant). |
+| `variable_set_id` | Optional+Computed + `mzeUseItemStateForUnknown` (new). |
+| `description` | Cannot be read; supplied through the object form of the import id. |
+| `access_control_policy_id` | Never read back from the API. |
+| Set element order | `contentKey()` compares canonical JSON (arrays sorted), so a different element order never causes a PUT. |
+
+Not fixable in the provider: a configuration that writes `[]` where the imported
+state has `null` is reported as a change by Terraform itself. Use `null`.
+
+### Not covered
+
+- A rule moved to another category on the FMC is not moved back.
+- A change of `description` made on the FMC is not detected.
+- With `terraform apply -refresh=false` the stored positions are stale; a needed
+  move is then refused at apply time instead of being planned.
+
+### Test coverage
+
+- `helpers/order_groups_test.go`, `helpers/min_fmc_version_test.go` — move set,
+  anchor choice, plan/apply agreement, version gate.
+- `resource_fmc_mze_access_rules_test.go` — filter token, schema derivation,
+  content comparison.
+- `resource_fmc_mze_access_rules_fake_test.go` — `reconcile()` against an
+  in-memory fake of the access-rules API: placement, planned and refused moves,
+  adoption, partial failure, tolerant delete, and the **index race** (another
+  writer shifts the indexes between the provider's read and its positional
+  write; the verify step repairs it, or fails naming the group).
+- `tests/mze_access_rules/run_test.py` — cases A1–A20 against a live FMC
+  (throwaway policy `perf-ar`).
+
+### Conflict risk on sync
+
+- `gen/templates/provider.go`: the `helpers` import, the `// mechanize-dk:patch14`
+  block before `data := FmcProviderData{…}`, and `NewMzeAccessRulesResource,`.
+- `gen/doc_category.go`: the `mze_access_rules` entry in `extraDocs`.
+- If upstream changes `fmc_access_rules` so that `items` is no longer a
+  `ListNestedAttribute`, `Schema()` reports a provider error and
+  `TestMzeAccessRulesSchema` fails. If the generated `AccessRules` model changes
+  shape (`Items`, `toBody`, `fromBody`, `fromBodyPartial`), the three small
+  wrappers `ruleBody` / `fromRule` / `applyResponse` need adjusting.
+
+---
+
 ## Re-applying after upstream sync
 
 After `git merge origin/main` (or rebase):
@@ -1012,11 +1156,19 @@ After `git merge origin/main` (or rebase):
    the code compiles against the (generated) `NetworkGroups` model. Run
    `tests/mze_network_groups_drift/run_test.sh`.
 
+12. **Patch 14** — the `resource_fmc_mze_access_rules*.go` files, the two new
+   helpers and the doc template are new files and survive merges. Check the
+   three edits in `gen/templates/provider.go` (helpers import, the
+   `// mechanize-dk:patch14` version check, `NewMzeAccessRulesResource,`) and
+   the `mze_access_rules` entry in `gen/doc_category.go`. Run
+   `go test ./internal/provider/ -run TestMze` and
+   `tests/mze_access_rules/run_test.py`.
+
 After the checks above, `go generate` must leave `git diff` empty (this is
 the CI check), and every suite under `tests/` must pass against a live FMC:
 `idempotency` (with `--ftdv`), `rule_position`, `network_groups_safe` at
 `--count 10` and `--count 1000`, `bulk_nat_tenants` (with `--ftdv`),
-`mze_network_groups_drift` and `stress-test --count 1000`.
+`mze_network_groups_drift`, `mze_access_rules` and `stress-test --count 1000`.
 
 ---
 

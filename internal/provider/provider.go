@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/CiscoDevNet/terraform-provider-fmc/internal/provider/helpers"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -318,6 +319,13 @@ func (p *FmcProvider) Configure(ctx context.Context, req provider.ConfigureReque
 		return
 	}
 
+	// mechanize-dk:patch14 begin — provider-wide minimum FMC version.
+	if err := helpers.CheckMinFMCVersion(c.FMCVersionParsed, c.FMCVersion); err != nil {
+		resp.Diagnostics.AddError("Unsupported FMC version", err.Error())
+		return
+	}
+	// mechanize-dk:patch14 end
+
 	data := FmcProviderData{Client: &c}
 	resp.DataSourceData = &data
 	resp.ResourceData = &data
@@ -536,6 +544,7 @@ func (p *FmcProvider) Resources(ctx context.Context) []func() resource.Resource 
 		NewMzeNetworkGroupsResource,
 		NewMzeManualNatRulesResource,
 		NewMzeAutoNatRulesResource,
+		NewMzeAccessRulesResource,
 	}
 }
 

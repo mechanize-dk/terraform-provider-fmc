@@ -46,6 +46,7 @@ var extraDocs = map[string]string{
 	"mze_network_groups":   "Objects",
 	"mze_manual_nat_rules": "Policies",
 	"mze_auto_nat_rules":   "Policies",
+	"mze_access_rules":     "Policies",
 }
 
 func SnakeCase(s string) string {

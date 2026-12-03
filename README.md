@@ -3,6 +3,8 @@
 
 # Terraform FMC Idempotent Provider
 
+> **Minimum FMC version: 10.1.1.** From fork release v2.8.101 the provider refuses to configure against an older FMC (`fmc_mze_access_rules` needs the bulk rule move that FMC 7.6.1 rejects). Use release v2.8.100 or older for an older FMC.
+
 This is a fork of [CiscoDevNet/terraform-provider-fmc](https://github.com/CiscoDevNet/terraform-provider-fmc). The primary addition in this fork is **idempotent resource creation**: when Terraform attempts to create an object that already exists in FMC (e.g. because it was created manually or by a previous run whose state was lost), the provider detects the conflict (HTTP 409, or HTTP 400 with an "already exists" body), looks up the existing object by name, and imports it into state — instead of failing with an error. It solves the following issues:
 
 - **Current FMC objects without terraform state**
@@ -24,6 +26,15 @@ The following objects are unchanged by this fix (and are therefore **not** idemp
 Other reliability improvements from this fork include transient-error retry on parallel FMC locks, a URL-length fix that prevents HTTP 400 on bulk rule deletes, and duplicate-recovery for `fmc_ftd_manual_nat_rule`. See [PATCHES.md](PATCHES.md) for the full list.
 
 Currently the following resources have been added:
+
+- **fmc_mze_access_rules** *(bulk, keyed access rules for one tenant in a shared policy)*
+  <br>Upstream `fmc_access_rules` is an ordered list that deletes and re-creates **every** rule on any change: all rules get new ids, and a failure between the delete and the create leaves the tenant without rules. `fmc_mze_access_rules` is a map keyed by a caller-chosen key instead:
+    - A change touches only the rules that changed. New keys are created in bulk, changed keys are updated in place (the id is kept, also on rename) and removed keys are deleted **last**, so a failed apply leaves extra rules, never missing ones.
+    - Order is not managed, except inside an **ordered group**: rules sharing an `order_group` are kept in ascending `order_rank` relative to each other, wherever they sit. Only the smallest set of members is moved. The FMC gives a moved rule a new id, which the plan shows together with a warning.
+    - Existing `fmc_access_rule` instances can be **imported with no FMC change and every id kept**; the import id is a JSON object mapping each key to its rule id.
+    - A rule that already exists under the configured name (for example after an interrupted apply) is adopted instead of failing.
+
+  See [docs/resources/mze_access_rules.md](docs/resources/mze_access_rules.md).
 
 - **fmc_mze_manual_nat_rules** *(bulk, tenant-scoped manual NAT rules)*
   <br>Cooperative ownership lets multiple tenants share one FTD NAT policy without stepping on each other: each resource instance only manages rules in the section (`before_auto`, `after_auto`) that match `match_on` (typically `source_interface_id` = the tenant's security zone) — rules that don't match are ignored. Tenant-chosen `key` per item gives stable identity across plans, so reorders don't thrash. Reuses the fork's duplicate-recovery helper so pre-existing FMC rules are adopted on apply rather than triggering an error.

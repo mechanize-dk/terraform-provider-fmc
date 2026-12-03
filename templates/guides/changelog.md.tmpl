@@ -7,6 +7,11 @@ description: |-
 
 # Changelog
 
+## 2.8.101 (mechanize-dk fork)
+
+- (Change) **BREAKING**: the provider now requires FMC 10.1.1 or newer and fails at configuration time against an older FMC. Use v2.8.100 for an older FMC
+- (Enhancement) Add support for `fmc_mze_access_rules`: keyed bulk access rules with in-place updates, ordered groups, adoption of existing rules and a JSON import id
+
 ## 2.8.0
 
 - (Enhancement) Add support for `fmc_access_control_policy_logging`
