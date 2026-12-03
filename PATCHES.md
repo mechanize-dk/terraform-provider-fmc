@@ -1080,7 +1080,7 @@ state has `null` is reported as a change by Terraform itself. Use `null`.
   adoption, partial failure, tolerant delete, and the **index race** (another
   writer shifts the indexes between the provider's read and its positional
   write; the verify step repairs it, or fails naming the group).
-- `tests/mze_access_rules/run_test.py` — cases A1–A20 against a live FMC
+- `tests/mze_access_rules/run_test.py` — cases A1–A21 against a live FMC
   (throwaway policy `perf-ar`).
 
 ### Conflict risk on sync

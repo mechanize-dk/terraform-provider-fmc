@@ -2,7 +2,7 @@
 """
 Acceptance tests for fmc_mze_access_rules (PATCHES.md "Patch 14").
 
-Runs cases A1..A20 against a live FMC (10.1.1 or newer) on a throwaway Access
+Runs cases A1..A21 against a live FMC (10.1.1 or newer) on a throwaway Access
 Control Policy named "perf-ar". The provider is built from this repository and
 used through a dev override; no `terraform init` is needed or wanted.
 
@@ -18,8 +18,13 @@ one REST session per user, so a clean run needs a second FMC user
 FMC_CHURN_PASSWORD). Without one the concurrent writer shares the provider's
 user and the two keep invalidating each other's token.
 
+A21 forces the index race that A19 only provokes by chance: the provider talks
+to the FMC through a local proxy (StaleIndexProxy) that holds each positional
+call, adds rules above the group with the provider's own token, and then lets
+the call through with its now stale ruleIndex. No second user is needed.
+
 Phases (a phase is run when any of its cases is selected):
-    main       A1-A7, A10, A14-A20, A12   one resource through its whole life
+    main       A1-A7, A10, A14-A21, A12   one resource through its whole life
     interrupt  A11                        apply killed after the bulk POST
     migrate    A8, A9                     fmc_access_rule -> fmc_mze_access_rules
     big        A13                        import id with --big entries
@@ -37,9 +42,10 @@ import sys
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 
-_VERSION = "1.1.0"
+_VERSION = "1.2.0"
 
 try:
     import requests
@@ -56,7 +62,7 @@ PREFIX = "perf-ar"
 RES = "fmc_mze_access_rules.tenant"
 
 PHASES = {
-    "main": ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A10", "A14", "A15", "A16", "A17", "A18", "A19", "A20", "A12"],
+    "main": ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A10", "A14", "A15", "A16", "A17", "A18", "A19", "A21", "A20", "A12"],
     "interrupt": ["A11"],
     "migrate": ["A8", "A9"],
     "big": ["A13"],
@@ -277,6 +283,123 @@ class Tf:
 
 def fmt_counts(c):
     return ", ".join(f"{k} {v}" for k, v in c.items())
+
+
+# ─── Stale-index proxy (A21) ─────────────────────────────────────────────────
+
+
+class StaleIndexProxy:
+    """
+    Plain-HTTP reverse proxy in front of the FMC, used as the provider's FMC_URL.
+
+    Every request is forwarded unchanged. A positional access-rule call (a bulk
+    POST or PUT carrying insertBefore/insertAfter) is first held while
+    `inject_count` rules are added to OTHER_CATEGORY, which sits above the test
+    category. That shifts every ruleIndex below it, so the held call arrives
+    with a stale index, exactly what a concurrent writer causes.
+
+    mode: "off" (forward only), "once" (disturb the first positional call) or
+    "always" (disturb every positional call).
+    """
+
+    HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-encoding", "content-length", "host", "accept-encoding"}
+
+    def __init__(self, fmc_url, inject_count=3):
+        self.fmc_url = fmc_url.rstrip("/")
+        self.inject_count = inject_count
+        self.mode = "off"
+        self.injections = 0  # positional calls that were disturbed
+        self.positional = []  # (method, path) of every positional call seen
+        self.errors = []
+        self._lock = threading.Lock()
+        self._serial = 0
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def _serve(self):
+                proxy.forward(self)
+
+            do_GET = do_POST = do_PUT = do_DELETE = _serve
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, request, client_address):
+                pass  # a client that hangs up is not worth a traceback
+
+        try:
+            self.server = Server(("127.0.0.1", 0), Handler)
+        except OSError as e:
+            raise TestError(f"cannot start the local proxy: {e}")
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _inject(self, path, token):
+        """Adds rules above the test category, using the provider's own session."""
+        with self._lock:
+            self._serial += 1
+            serial = self._serial
+        url = self.fmc_url + path.split("/accessrules")[0] + f"/accessrules?bulk=true&category={quote(OTHER_CATEGORY)}"
+        body = [{"type": "AccessRule", "name": f"{PREFIX}-stale-{serial}-{k}", "action": "ALLOW", "enabled": True} for k in range(self.inject_count)]
+        for attempt in range(6):
+            try:
+                r = requests.post(url, data=json.dumps(body), verify=False, timeout=300,
+                                  headers={"X-auth-access-token": token, "Content-Type": "application/json"})
+            except requests.RequestException as e:
+                self.errors.append(f"injecting rules failed: {e}")
+                return
+            if r.status_code in (200, 201):
+                with self._lock:
+                    self.injections += 1
+                return
+            if r.status_code == 429 or (r.status_code == 400 and ("parallel" in r.text.lower() or "another operation" in r.text.lower())):
+                time.sleep(3 + 2 * attempt)
+                continue
+            break
+        self.errors.append(f"injecting rules failed: HTTP {r.status_code} {r.text[:300]}")
+
+    def forward(self, handler):
+        method, path = handler.command, handler.path
+        try:
+            length = int(handler.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        body = handler.rfile.read(length) if length else None
+        positional = method in ("POST", "PUT") and "/accessrules" in path and ("insertBefore=" in path or "insertAfter=" in path)
+        if positional:
+            with self._lock:
+                self.positional.append((method, path))
+                disturb = self.mode == "always" or (self.mode == "once" and len(self.positional) == 1)
+            if disturb:
+                self._inject(path, handler.headers.get("X-auth-access-token", ""))
+        headers = {k: v for k, v in handler.headers.items() if k.lower() not in self.HOP_HEADERS}
+        try:
+            r = requests.request(method, self.fmc_url + path, data=body, headers=headers, verify=False, timeout=600)
+            status, payload = r.status_code, r.content
+            out_headers = [(k, v) for k, v in r.headers.items() if k.lower() not in self.HOP_HEADERS]
+        except requests.RequestException as e:
+            self.errors.append(f"{method} {path}: {e}")
+            status = 502
+            payload = json.dumps({"error": {"messages": [{"description": f"test proxy could not reach the FMC: {e}"}]}}).encode()
+            out_headers = [("Content-Type", "application/json")]
+        try:
+            handler.send_response(status)
+            for k, v in out_headers:
+                handler.send_header(k, v)
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+        except OSError:
+            pass  # the provider went away
 
 
 # ─── Config generation ───────────────────────────────────────────────────────
@@ -633,6 +756,83 @@ def phase_main(fmc, tf, env, count, selected):
             tf.apply()
             check("A19", group_in_order(fmc, env, names), "a second apply restored the order")
         check("A19", not tf.plan()[0], "next plan is empty")
+
+    if want("A21"):
+        header("A21 forced index race: stale index on a positional call")
+        proxy = StaleIndexProxy(fmc.url)
+        tf_proxy = Tf(tf.terraform, tf.dir, dict(tf.env, FMC_URL=proxy.url))
+
+        def drop_injected():
+            for leftover in category_order(fmc, env, OTHER_CATEGORY):
+                fmc.call("DELETE", f"/policy/accesspolicies/{env['acp']}/accessrules/{leftover['id']}", ok=None)
+
+        def one_of_each(names):
+            on_fmc = [r["name"] for r in category_order(fmc, env)]
+            return all(on_fmc.count(n) == 1 for n in names) and len(on_fmc) == len(items)
+
+        try:
+            # (a) one disturbance: the verify step has to notice and repair.
+            items["g4:a"] = group_item(env, "g4", 1, "a")
+            items["g4:c"] = group_item(env, "g4", 3, "c")
+            write(items)
+            tf.apply()
+            before = tf.items()
+            items["g4:b"] = group_item(env, "g4", 2, "b")
+            write(items)
+            names = [items["g4:a"]["name"], items["g4:b"]["name"], items["g4:c"]["name"]]
+            proxy.mode = "once"
+            rc, out = tf_proxy.apply(expect_ok=False)
+            proxy.mode = "off"
+            if proxy.errors:
+                raise TestError("A21 proxy: " + "; ".join(proxy.errors))
+            c = tf_proxy.counts()
+            with open(tf_proxy.log, errors="replace") as f:
+                repair_logged = "is out of order after the apply" in f.read()
+            drop_injected()
+            ids = tf.items()
+            note("A21", f"one stale index: {proxy.injections} positional call disturbed with {proxy.inject_count} rules added above; "
+                        f"apply exit code {rc}; requests {fmt_counts(c)}")
+            if rc != 0:
+                note("A21", "apply error: " + " ".join(out[out.find("Error:"):].split())[:600])
+            check("A21", proxy.injections == 1, "the positional POST was held and sent with a stale index")
+            check("A21", repair_logged and c["PUT"] >= 1, f"the verify step found the group out of order and re-placed a member ({c['PUT']} move PUT)")
+            check("A21", rc == 0 and group_in_order(fmc, env, names), "apply succeeded and the group is in rank order")
+            check("A21", all(ids.get(k) == before[k] for k in before), "no existing rule changed id")
+            check("A21", one_of_each(names), "no duplicate or missing rule")
+            check("A21", not tf.plan()[0], "next plan is empty")
+
+            # (b) every positional call disturbed: the apply must give up loudly.
+            items["g5:a"] = group_item(env, "g5", 1, "a")
+            items["g5:c"] = group_item(env, "g5", 3, "c")
+            write(items)
+            tf.apply()
+            items["g5:b"] = group_item(env, "g5", 2, "b")
+            write(items)
+            names = [items["g5:a"]["name"], items["g5:b"]["name"], items["g5:c"]["name"]]
+            seen, disturbed = len(proxy.positional), proxy.injections
+            proxy.mode = "always"
+            rc, out = tf_proxy.apply(expect_ok=False)
+            proxy.mode = "off"
+            if proxy.errors:
+                raise TestError("A21 proxy: " + "; ".join(proxy.errors))
+            c = tf_proxy.counts()
+            drop_injected()
+            flat = " ".join(out.split())
+            note("A21", f"every index stale: {proxy.injections - disturbed} of {len(proxy.positional) - seen} positional calls disturbed; "
+                        f"apply exit code {rc}; requests {fmt_counts(c)}")
+            if rc != 0:
+                note("A21", "apply error: " + flat[flat.find("Error:"):][:600])
+            check("A21", rc != 0 and "still out of order after 3 attempts" in flat, "apply fails after 3 repair attempts")
+            check("A21", '"g5"' in flat and all(n in flat for n in names), "the error names the group and its rules (never silently wrong)")
+            check("A21", c["PUT"] == 3, f"exactly 3 repair moves were tried ({c['PUT']} move PUT)")
+            check("A21", one_of_each(names), "no duplicate or missing rule after the failed apply")
+            time.sleep(5)  # the FMC's name filter lags behind the moves
+            tf.apply()
+            check("A21", group_in_order(fmc, env, names), "an undisturbed apply restored the order")
+            check("A21", not tf.plan()[0], "next plan is empty")
+        finally:
+            proxy.close()
+            drop_injected()
 
     if want("A20"):
         header("A20 plan-time validation")
