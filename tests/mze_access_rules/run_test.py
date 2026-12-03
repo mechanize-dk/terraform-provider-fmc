@@ -9,7 +9,14 @@ used through a dev override; no `terraform init` is needed or wanted.
 Usage:
     python3 run_test.py -u <user> -p <pass> --url https://<fmc> \\
         [--terraform /path/to/terraform] [--count 230] [--big 3000] \\
-        [--tests A1,A2,...] [--keep]
+        [--tests A1,A2,...] [--keep] \\
+        [--churn-username <user2> --churn-password <pass2>]
+
+A19 makes concurrent changes to the policy while an apply runs. The FMC allows
+one REST session per user, so a clean run needs a second FMC user
+(--churn-username / --churn-password, or FMC_CHURN_USERNAME /
+FMC_CHURN_PASSWORD). Without one the concurrent writer shares the provider's
+user and the two keep invalidating each other's token.
 
 Phases (a phase is run when any of its cases is selected):
     main       A1-A7, A10, A14-A20, A12   one resource through its whole life
@@ -32,7 +39,7 @@ import threading
 import time
 from urllib.parse import quote
 
-_VERSION = "1.0.3"
+_VERSION = "1.1.0"
 
 try:
     import requests
@@ -581,7 +588,10 @@ def phase_main(fmc, tf, env, count, selected):
         items["g3:b"] = group_item(env, "g3", 2, "b")
         write(items)
         stop = threading.Event()
-        churn_fmc = Fmc(fmc.url, fmc.user, fmc.password)
+        if env["churn_user"] == fmc.user:
+            note("A19", "no second FMC user given (--churn-username): the concurrent writer shares the provider's user, "
+                        "so expect HTTP 401 noise from the one-session-per-user limit")
+        churn_fmc = Fmc(fmc.url, env["churn_user"], env["churn_password"])
         churned = [0]
 
         def churn():
@@ -903,11 +913,16 @@ def main():
     ap.add_argument("--count", type=int, default=230, help="rules per case (default 230)")
     ap.add_argument("--big", type=int, default=3000, help="entries in the A13 import id (default 3000)")
     ap.add_argument("--tests", default="", help="comma-separated cases, e.g. A1,A8 (default: all)")
+    ap.add_argument("--churn-username", default=os.environ.get("FMC_CHURN_USERNAME"),
+                    help="second FMC user for the concurrent writer in A19 (default: the main user)")
+    ap.add_argument("--churn-password", default=os.environ.get("FMC_CHURN_PASSWORD"))
     ap.add_argument("--keep", action="store_true", help="keep the FMC objects and the work directory")
     args = ap.parse_args()
     print(f"fmc_mze_access_rules acceptance tests v{_VERSION}")
     if not (args.username and args.password and args.url):
         sys.exit("ERROR: -u, -p and --url (or FMC_USERNAME, FMC_PASSWORD, FMC_URL) are required")
+    if bool(args.churn_username) != bool(args.churn_password):
+        sys.exit("ERROR: --churn-username and --churn-password must be given together")
     if not shutil.which(args.terraform) and not os.path.isfile(args.terraform):
         sys.exit(f"ERROR: terraform not found ({args.terraform}); pass --terraform /path/to/terraform")
     all_cases = [c for cases in PHASES.values() for c in cases]
@@ -935,6 +950,8 @@ def main():
         print(f"FMC version: {fmc.version()}")
         header("Preparing the FMC")
         fmc_env = setup_fmc(fmc)
+        fmc_env["churn_user"] = args.churn_username or args.username
+        fmc_env["churn_password"] = args.churn_password or args.password
 
         def tf_for(name):
             return Tf(args.terraform, os.path.join(work, name), env)

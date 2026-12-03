@@ -42,3 +42,6 @@ running.sh
 CLAUDE.md
 .claude/
 .fmc.env
+
+# Python bytecode from the test scripts
+__pycache__/
